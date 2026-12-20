@@ -1,6 +1,26 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import firebaseConfig from '../../firebase-applet-config.json';
+
+function resolveFirebaseProjectId(): string {
+  const fromEnv = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (fromEnv) return fromEnv;
+
+  const candidates: Array<string | URL> = [
+    new URL('../../firebase-applet-config.json', import.meta.url),
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      const cfg = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { projectId?: string };
+      if (cfg.projectId) return cfg.projectId;
+    }
+  }
+  throw new Error('Could not resolve Firebase projectId for ID token verification.');
+}
+
+const firebaseConfig = { projectId: resolveFirebaseProjectId() };
 
 export interface VerifiedFirebaseUser {
   uid: string;
