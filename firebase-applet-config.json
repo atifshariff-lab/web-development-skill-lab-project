@@ -1,12 +1,13 @@
 {
-  "projectId": "gen-lang-client-0453701454",
-  "appId": "1:99003928460:web:64681f667d4d79daa150a9",
-  "apiKey": "AIzaSyD-RD_740yHtTErGuwXe3N9CxV3nA4g1fI",
-  "authDomain": "gen-lang-client-0453701454.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-2c87b015-9b84-4186-b302-432e8ae8fd06",
-  "storageBucket": "gen-lang-client-0453701454.firebasestorage.app",
-  "messagingSenderId": "99003928460",
-  "measurementId": "",
-  "oAuthClientId": "99003928460-nhopbsjl7bs6bteffj6oq0m2oe2bsbro.apps.googleusercontent.com",
+  "projectId": "atif-lab",
+  "appId": "1:714046263101:web:43c8767fd80a36fa0b7f54",
+  "apiKey": "AIzaSyCNKg2ybaGVIVd48965Zkhzeff4nLaZI2I",
+  "authDomain": "atif-lab.firebaseapp.com",
+  "databaseURL": "https://atif-lab-default-rtdb.firebaseio.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "atif-lab.firebasestorage.app",
+  "messagingSenderId": "714046263101",
+  "measurementId": "G-1H3TPD3Z4P",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
