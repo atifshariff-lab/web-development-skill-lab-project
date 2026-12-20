@@ -9,17 +9,15 @@ import {
   Bell,
   Sun,
   Moon,
-  LogOut,
   Menu,
   X,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
-import { useAuth } from '../lib/AuthContext';
+import { useWorkspace } from '../lib/WorkspaceContext';
 import { useTheme } from '../lib/ThemeContext';
 import { useToast } from '../lib/ToastContext';
 import { updateUserProfile } from '../lib/dataService';
-import { logOut } from '../lib/firebase';
 import type { NotificationItem } from '../shared/types';
 
 export type NavSection =
@@ -93,7 +91,7 @@ export function AppShell({
   onMarkNotificationRead,
   children,
 }: AppShellProps) {
-  const { user, profile, refreshProfile } = useAuth();
+  const { uid, profile, refreshProfile } = useWorkspace();
   const { resolvedTheme, setTheme } = useTheme();
   const { showToast } = useToast();
   const [collapsed, setCollapsed] = useState(false);
@@ -108,9 +106,9 @@ export function AppShell({
     const next = resolvedTheme === 'dark' ? 'light' : 'dark';
     setTheme(next);
     showToast({ message: next === 'dark' ? 'Night mode turned on.' : 'Day mode turned on.' });
-    if (user?.uid && profile) {
+    if (profile) {
       const seq = ++themeWriteSeqRef.current;
-      void updateUserProfile(user.uid, { theme: next })
+      void updateUserProfile(uid, { theme: next })
         .then(() => {
           if (themeWriteSeqRef.current === seq) {
             return refreshProfile();
@@ -193,7 +191,12 @@ export function AppShell({
             {!collapsed && <span>Settings</span>}
           </button>
 
-          <div className="flex items-center gap-3 px-2 py-2 mt-1">
+          <button
+            type="button"
+            onClick={() => handleSelectNav('settings')}
+            title={collapsed ? profile?.displayName || 'Member' : undefined}
+            className="w-full flex items-center gap-3 px-2 py-2 mt-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-left"
+          >
             <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-800 flex items-center justify-center text-xs font-semibold text-slate-700 dark:text-slate-300 shrink-0 overflow-hidden">
               {profile?.photoURL ? (
                 <img
@@ -203,39 +206,24 @@ export function AppShell({
                   className="w-full h-full object-cover"
                 />
               ) : (
-                (profile?.displayName || user?.email || 'M').slice(0, 1).toUpperCase()
+                (profile?.displayName || 'M').slice(0, 1).toUpperCase()
               )}
             </div>
             {!collapsed && (
               <div className="min-w-0 flex-1">
                 <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  {profile?.displayName || user?.displayName || 'Member'}
+                  {profile?.displayName || 'Member'}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void logOut()}
-                  className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
-                >
-                  Sign out
-                </button>
+                <div className="text-[11px] text-slate-500 truncate">
+                  Saved on this device
+                </div>
               </div>
             )}
-          </div>
-          {collapsed && (
-            <button
-              type="button"
-              onClick={() => void logOut()}
-              aria-label="Sign out"
-              title="Sign out"
-              className="w-full flex items-center justify-center p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          )}
+          </button>
         </div>
       </aside>
 
-      {/* Mobile "More" Drawer (Progress, Settings, Sign Out) */}
+      {/* Mobile "More" Drawer */}
       {moreOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
@@ -304,17 +292,12 @@ export function AppShell({
               </button>
             </nav>
             <div className="p-3 border-t border-slate-200 dark:border-slate-800">
-              <div className="px-3 py-2 text-xs text-slate-500 truncate">
-                {profile?.displayName || user?.displayName || user?.email}
+              <div className="px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
+                {profile?.displayName || 'Member'}
               </div>
-              <button
-                type="button"
-                onClick={() => void logOut()}
-                className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Sign out</span>
-              </button>
+              <div className="px-3 pb-1 text-[11px] text-slate-500">
+                Saved locally on this device
+              </div>
             </div>
           </aside>
         </div>

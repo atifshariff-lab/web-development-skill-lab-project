@@ -3,11 +3,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/ai/*.ts": {
-      "maxDuration": 60,
-      "includeFiles": "firebase-applet-config.json"
-    },
-    "api/automation/*.ts": {
-      "includeFiles": "firebase-applet-config.json"
+      "maxDuration": 60
     }
   },
   "rewrites": [

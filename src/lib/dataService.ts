@@ -1,20 +1,3 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { auth, db } from './firebase';
-import { handleFirestoreError, OperationType } from './firestoreErrors';
 import type {
   AchievementBadge,
   AiWeeklyInsight,
@@ -28,6 +11,103 @@ import type {
   WeeklyReview,
 } from '../shared/types';
 import { addDaysToIsoDate, getWeekBoundsForDate } from '../shared/weekUtils';
+
+export const LOCAL_USER_ID = 'local-user';
+const STORAGE_KEY = 'weekly_review_local_data_v1';
+
+interface LocalWorkspaceStore {
+  profile: UserProfile | null;
+  weeklyReviews: Record<string, WeeklyReview>;
+  goals: Record<string, Goal>;
+  habits: Record<string, Habit>;
+  habitLogs: Record<string, HabitLog>;
+  aiInsights: Record<string, AiWeeklyInsight>;
+  coachMessages: Record<string, CoachMessage>;
+  notifications: Record<string, NotificationItem>;
+  journalEntries: Record<string, JournalEntry>;
+  achievements: Record<string, AchievementBadge>;
+}
+
+const memoryFallback = new Map<string, string>();
+
+function createEmptyStore(): LocalWorkspaceStore {
+  return {
+    profile: null,
+    weeklyReviews: {},
+    goals: {},
+    habits: {},
+    habitLogs: {},
+    aiInsights: {},
+    coachMessages: {},
+    notifications: {},
+    journalEntries: {},
+    achievements: {},
+  };
+}
+
+function readRawStorage(key: string): string | null {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return memoryFallback.get(key) ?? null;
+    }
+  }
+  return memoryFallback.get(key) ?? null;
+}
+
+function writeRawStorage(key: string, value: string): void {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(key, value);
+      return;
+    } catch {
+      // Fall through to in-memory storage if localStorage is unavailable or full
+    }
+  }
+  memoryFallback.set(key, value);
+}
+
+function removeRawStorage(key: string): void {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // Ignore storage removal errors
+    }
+  }
+  memoryFallback.delete(key);
+}
+
+function readStore(): LocalWorkspaceStore {
+  const raw = readRawStorage(STORAGE_KEY);
+  if (!raw) return createEmptyStore();
+  try {
+    const parsed = JSON.parse(raw) as Partial<LocalWorkspaceStore>;
+    return {
+      profile: parsed.profile ?? null,
+      weeklyReviews: parsed.weeklyReviews ?? {},
+      goals: parsed.goals ?? {},
+      habits: parsed.habits ?? {},
+      habitLogs: parsed.habitLogs ?? {},
+      aiInsights: parsed.aiInsights ?? {},
+      coachMessages: parsed.coachMessages ?? {},
+      notifications: parsed.notifications ?? {},
+      journalEntries: parsed.journalEntries ?? {},
+      achievements: parsed.achievements ?? {},
+    };
+  } catch {
+    return createEmptyStore();
+  }
+}
+
+function writeStore(store: LocalWorkspaceStore): void {
+  writeRawStorage(STORAGE_KEY, JSON.stringify(store));
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
 
 function sanitizeId(raw: string, fallback = 'item'): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
@@ -49,23 +129,10 @@ function isValidTimeHHMM(raw: string): boolean {
   return typeof raw === 'string' && /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(raw);
 }
 
-function isMissingIndexError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  const message = (err as { message?: unknown }).message;
-  return (
-    code === 'failed-precondition' ||
-    (typeof message === 'string' && /requires an index/i.test(message))
-  );
-}
-
 function getComparableValue(raw: unknown): number | string {
   if (typeof raw === 'string') return raw;
   if (typeof raw === 'number') return raw;
   if (raw && typeof raw === 'object') {
-    if (typeof (raw as { toMillis?: unknown }).toMillis === 'function') {
-      return (raw as { toMillis: () => number }).toMillis();
-    }
     if (typeof (raw as { seconds?: unknown }).seconds === 'number') {
       return (raw as { seconds: number }).seconds * 1000;
     }
@@ -73,63 +140,25 @@ function getComparableValue(raw: unknown): number | string {
   return 0;
 }
 
-async function listWithOrderFallback<T extends { id?: string }>(params: {
-  uid: string;
-  subcollection: string;
-  orderField: string;
-  direction: 'asc' | 'desc';
-  maxItems: number;
-}): Promise<T[]> {
-  const { uid, subcollection, orderField, direction, maxItems } = params;
-  const colRef = collection(db, 'users', uid, subcollection);
-  try {
-    const indexedQuery = query(
-      colRef,
-      where('userId', '==', uid),
-      orderBy(orderField, direction),
-      limit(maxItems),
-    );
-    const snap = await getDocs(indexedQuery);
-    return snap.docs.map((d) => ({ ...(d.data() as T), id: d.id }));
-  } catch (err) {
-    if (!isMissingIndexError(err)) throw err;
-    const fallbackQuery = query(colRef, where('userId', '==', uid));
-    const snap = await getDocs(fallbackQuery);
-    const items = snap.docs.map((d) => ({ ...(d.data() as T), id: d.id }));
-    items.sort((a, b) => {
-      const av = getComparableValue((a as Record<string, unknown>)[orderField]);
-      const bv = getComparableValue((b as Record<string, unknown>)[orderField]);
-      if (av === bv) return 0;
-      const cmp = av < bv ? -1 : 1;
-      return direction === 'asc' ? cmp : -cmp;
-    });
-    return items.slice(0, maxItems);
-  }
-}
-
-async function requireAuthenticatedUser(expectedUid: string) {
-  await auth.authStateReady();
-  const current = auth.currentUser;
-  if (!current || current.uid !== expectedUid) {
-    throw new Error('Your session expired or was signed out. Please sign in again to continue.');
-  }
-  return current;
+function sortItems<T>(items: T[], field: keyof T & string, direction: 'asc' | 'desc', maxItems: number): T[] {
+  const copy = [...items];
+  copy.sort((a, b) => {
+    const av = getComparableValue((a as Record<string, unknown>)[field]);
+    const bv = getComparableValue((b as Record<string, unknown>)[field]);
+    if (av === bv) return 0;
+    const cmp = av < bv ? -1 : 1;
+    return direction === 'asc' ? cmp : -cmp;
+  });
+  return copy.slice(0, maxItems);
 }
 
 // ---------------------------------------------------------------------------
 // User Profile
 // ---------------------------------------------------------------------------
 
-export async function getUserProfile(uid: string): Promise<UserProfile | null> {
-  const path = `users/${uid}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) return null;
-    return snap.data() as UserProfile;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
+export async function getUserProfile(_uid: string): Promise<UserProfile | null> {
+  const store = readStore();
+  return store.profile;
 }
 
 export async function createOrEnsureUserProfile(params: {
@@ -139,10 +168,9 @@ export async function createOrEnsureUserProfile(params: {
   photoURL?: string;
   skipExistenceCheck?: boolean;
 }): Promise<UserProfile> {
-  await requireAuthenticatedUser(params.uid);
-  if (!params.skipExistenceCheck) {
-    const existing = await getUserProfile(params.uid);
-    if (existing) return existing;
+  const store = readStore();
+  if (!params.skipExistenceCheck && store.profile) {
+    return store.profile;
   }
 
   const detectedTz =
@@ -157,8 +185,9 @@ export async function createOrEnsureUserProfile(params: {
     'Member'
   ).slice(0, 120);
 
+  const timestamp = nowIso();
   const profileData: UserProfile = {
-    uid: params.uid,
+    uid: params.uid || LOCAL_USER_ID,
     email: cleanEmail,
     displayName: cleanDisplayName,
     photoURL: (params.photoURL || '').trim().slice(0, 500),
@@ -172,92 +201,67 @@ export async function createOrEnsureUserProfile(params: {
     theme: 'light',
     aiEnabled: true,
     aiTone: 'analytical',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt: timestamp,
+    updatedAt: timestamp,
   };
 
-  try {
-    await setDoc(doc(db, 'users', params.uid), profileData);
-    return profileData;
-  } catch (err) {
-    // Handle concurrent creation races (e.g. React StrictMode double-mount or rapid auth events)
-    try {
-      const refetched = await getDoc(doc(db, 'users', params.uid));
-      if (refetched.exists()) {
-        return refetched.data() as UserProfile;
-      }
-    } catch {
-      // Fall through to report the original create error
-    }
-    handleFirestoreError(err, OperationType.CREATE, `users/${params.uid}`);
-  }
+  store.profile = profileData;
+  writeStore(store);
+  return profileData;
 }
 
 export async function updateUserProfile(
   uid: string,
-  updates: Partial<
-    Omit<UserProfile, 'uid' | 'createdAt' | 'updatedAt'>
-  >,
+  updates: Partial<Omit<UserProfile, 'uid' | 'createdAt' | 'updatedAt'>>,
 ): Promise<void> {
-  const path = `users/${uid}`;
   if (updates.reminderTime !== undefined && !isValidTimeHHMM(updates.reminderTime)) {
     throw new Error('Reminder time must be in HH:MM 24-hour format.');
   }
-  await requireAuthenticatedUser(uid);
-  try {
-    const payload: Record<string, unknown> = {
-      updatedAt: serverTimestamp(),
-    };
-    if (updates.email !== undefined) payload.email = updates.email.trim().slice(0, 254);
-    if (updates.displayName !== undefined) payload.displayName = updates.displayName.trim().slice(0, 120) || 'Member';
-    if (updates.photoURL !== undefined) payload.photoURL = updates.photoURL.trim().slice(0, 500);
-    if (updates.timezone !== undefined) payload.timezone = (updates.timezone.trim() || 'UTC').slice(0, 80);
-    if (updates.reminderDay !== undefined) payload.reminderDay = updates.reminderDay;
-    if (updates.reminderTime !== undefined) payload.reminderTime = updates.reminderTime;
-    if (updates.inAppNotifications !== undefined) payload.inAppNotifications = updates.inAppNotifications;
-    if (updates.emailNotifications !== undefined) payload.emailNotifications = updates.emailNotifications;
-    if (updates.browserNotifications !== undefined) payload.browserNotifications = updates.browserNotifications;
-    if (updates.followUpReminder !== undefined) payload.followUpReminder = updates.followUpReminder;
-    if (updates.theme !== undefined) payload.theme = updates.theme;
-    if (updates.aiEnabled !== undefined) payload.aiEnabled = updates.aiEnabled;
-    if (updates.aiTone !== undefined) payload.aiTone = updates.aiTone;
+  const store = readStore();
+  const current =
+    store.profile ??
+    (await createOrEnsureUserProfile({
+      uid: uid || LOCAL_USER_ID,
+      email: '',
+      displayName: 'Member',
+      skipExistenceCheck: true,
+    }));
 
-    await updateDoc(doc(db, 'users', uid), payload);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+  const updated: UserProfile = {
+    ...current,
+    updatedAt: nowIso(),
+  };
+
+  if (updates.email !== undefined) updated.email = updates.email.trim().slice(0, 254);
+  if (updates.displayName !== undefined) updated.displayName = updates.displayName.trim().slice(0, 120) || 'Member';
+  if (updates.photoURL !== undefined) updated.photoURL = updates.photoURL.trim().slice(0, 500);
+  if (updates.timezone !== undefined) updated.timezone = (updates.timezone.trim() || 'UTC').slice(0, 80);
+  if (updates.reminderDay !== undefined) updated.reminderDay = updates.reminderDay;
+  if (updates.reminderTime !== undefined) updated.reminderTime = updates.reminderTime;
+  if (updates.inAppNotifications !== undefined) updated.inAppNotifications = updates.inAppNotifications;
+  if (updates.emailNotifications !== undefined) updated.emailNotifications = updates.emailNotifications;
+  if (updates.browserNotifications !== undefined) updated.browserNotifications = updates.browserNotifications;
+  if (updates.followUpReminder !== undefined) updated.followUpReminder = updates.followUpReminder;
+  if (updates.theme !== undefined) updated.theme = updates.theme;
+  if (updates.aiEnabled !== undefined) updated.aiEnabled = updates.aiEnabled;
+  if (updates.aiTone !== undefined) updated.aiTone = updates.aiTone;
+
+  store.profile = updated;
+  writeStore(store);
 }
 
 // ---------------------------------------------------------------------------
 // Weekly Reviews
 // ---------------------------------------------------------------------------
 
-export async function listWeeklyReviews(uid: string): Promise<WeeklyReview[]> {
-  const path = `users/${uid}/weeklyReviews`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<WeeklyReview>({
-      uid,
-      subcollection: 'weeklyReviews',
-      orderField: 'weekStart',
-      direction: 'desc',
-      maxItems: 104,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listWeeklyReviews(_uid: string): Promise<WeeklyReview[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.weeklyReviews), 'weekStart', 'desc', 104);
 }
 
-export async function getWeeklyReview(uid: string, weekStart: string): Promise<WeeklyReview | null> {
-  const path = `users/${uid}/weeklyReviews/${weekStart}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const snap = await getDoc(doc(db, 'users', uid, 'weeklyReviews', weekStart));
-    if (!snap.exists()) return null;
-    return { ...(snap.data() as WeeklyReview), id: snap.id };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
+export async function getWeeklyReview(_uid: string, weekStart: string): Promise<WeeklyReview | null> {
+  const store = readStore();
+  return store.weeklyReviews[weekStart] ?? null;
 }
 
 export async function saveWeeklyReview(
@@ -268,70 +272,50 @@ export async function saveWeeklyReview(
   if (!isIsoDate(weekId)) {
     throw new Error('Review week start date must be in YYYY-MM-DD format.');
   }
-  const path = `users/${uid}/weeklyReviews/${weekId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const existing = await getDoc(doc(db, 'users', uid, 'weeklyReviews', weekId));
-    const cleanPayload = {
-      userId: uid,
-      weekStart: weekId,
-      weekEnd: isIsoDate(review.weekEnd) ? review.weekEnd : addDaysToIsoDate(weekId, 6),
-      status: review.status,
-      wentWell: (review.wentWell || '').slice(0, 8000),
-      achievements: clampStringList(review.achievements || [], 20, 300),
-      achievementTags: clampStringList(review.achievementTags || [], 12, 60),
-      slipped: (review.slipped || '').slice(0, 8000),
-      unfinishedTasks: clampStringList(review.unfinishedTasks || [], 20, 300),
-      obstacles: clampStringList(review.obstacles || [], 15, 200),
-      distractions: clampStringList(review.distractions || [], 15, 200),
-      improvementNotes: (review.improvementNotes || '').slice(0, 4000),
-      weeklyRating: Math.max(1, Math.min(10, Math.round(review.weeklyRating || 7))),
-      mood: review.mood || 'focused',
-      energyLevel: Math.max(1, Math.min(10, Math.round(review.energyLevel || 7))),
-      biggestAchievement: (review.biggestAchievement || '').slice(0, 1000),
-      biggestLesson: (review.biggestLesson || '').slice(0, 1000),
-      oneThingToImprove: (review.oneThingToImprove || '').slice(0, 1000),
-      productivityScore: Math.max(0, Math.min(100, Math.round(review.productivityScore || 0))),
-      completedAt:
-        review.status === 'completed'
-          ? existing.exists() && existing.data().completedAt
-            ? existing.data().completedAt
-            : serverTimestamp()
-          : null,
-      updatedAt: serverTimestamp(),
-    };
 
-    if (!existing.exists()) {
-      await setDoc(doc(db, 'users', uid, 'weeklyReviews', weekId), {
-        ...cleanPayload,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(doc(db, 'users', uid, 'weeklyReviews', weekId), cleanPayload);
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  const store = readStore();
+  const existing = store.weeklyReviews[weekId];
+  const timestamp = nowIso();
+
+  store.weeklyReviews[weekId] = {
+    id: weekId,
+    userId: uid || LOCAL_USER_ID,
+    weekStart: weekId,
+    weekEnd: isIsoDate(review.weekEnd) ? review.weekEnd : addDaysToIsoDate(weekId, 6),
+    status: review.status,
+    wentWell: (review.wentWell || '').slice(0, 8000),
+    achievements: clampStringList(review.achievements || [], 20, 300),
+    achievementTags: clampStringList(review.achievementTags || [], 12, 60),
+    slipped: (review.slipped || '').slice(0, 8000),
+    unfinishedTasks: clampStringList(review.unfinishedTasks || [], 20, 300),
+    obstacles: clampStringList(review.obstacles || [], 15, 200),
+    distractions: clampStringList(review.distractions || [], 15, 200),
+    improvementNotes: (review.improvementNotes || '').slice(0, 4000),
+    weeklyRating: Math.max(1, Math.min(10, Math.round(review.weeklyRating || 7))),
+    mood: review.mood || 'focused',
+    energyLevel: Math.max(1, Math.min(10, Math.round(review.energyLevel || 7))),
+    biggestAchievement: (review.biggestAchievement || '').slice(0, 1000),
+    biggestLesson: (review.biggestLesson || '').slice(0, 1000),
+    oneThingToImprove: (review.oneThingToImprove || '').slice(0, 1000),
+    productivityScore: Math.max(0, Math.min(100, Math.round(review.productivityScore || 0))),
+    completedAt:
+      review.status === 'completed'
+        ? existing?.completedAt ?? timestamp
+        : null,
+    createdAt: existing?.createdAt ?? timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
 }
 
 // ---------------------------------------------------------------------------
 // Goals
 // ---------------------------------------------------------------------------
 
-export async function listGoals(uid: string): Promise<Goal[]> {
-  const path = `users/${uid}/goals`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<Goal>({
-      uid,
-      subcollection: 'goals',
-      orderField: 'weekStart',
-      direction: 'desc',
-      maxItems: 200,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listGoals(_uid: string): Promise<Goal[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.goals), 'weekStart', 'desc', 200);
 }
 
 export async function saveGoal(
@@ -346,62 +330,53 @@ export async function saveGoal(
     throw new Error('Goal week start date must be in YYYY-MM-DD format.');
   }
   const goalId = sanitizeId(goal.id || `goal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-  const path = `users/${uid}/goals/${goalId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const existing = await getDoc(doc(db, 'users', uid, 'goals', goalId));
-    const cleanMilestones = (goal.milestones || []).slice(0, 15).map((m) => ({
-      id: sanitizeId(m.id || `m_${Math.random().toString(36).slice(2, 7)}`),
-      title: (m.title || '').slice(0, 200),
-      completed: Boolean(m.completed),
-    }));
+  const store = readStore();
+  const existing = store.goals[goalId];
+  const timestamp = nowIso();
 
-    const basePayload = {
-      userId: uid,
-      weekStart: goal.weekStart,
-      slotIndex: typeof goal.slotIndex === 'number' ? Math.max(0, Math.min(20, goal.slotIndex)) : 0,
-      title: cleanTitle,
-      description: (goal.description || '').slice(0, 2000),
-      priority: goal.priority || 'medium',
-      category: (goal.category || 'General').trim().slice(0, 60) || 'General',
-      deadline: (goal.deadline || '').slice(0, 20),
-      measurableTarget: (goal.measurableTarget || '').slice(0, 300),
-      longTermObjective: (goal.longTermObjective || '').slice(0, 200),
-      status: goal.status || 'pending',
-      progress: Math.max(0, Math.min(100, Math.round(goal.progress || 0))),
-      milestones: cleanMilestones,
-      ...(goal.carriedFromGoalId?.trim()
+  const cleanMilestones = (goal.milestones || []).slice(0, 15).map((m) => ({
+    id: sanitizeId(m.id || `m_${Math.random().toString(36).slice(2, 7)}`),
+    title: (m.title || '').slice(0, 200),
+    completed: Boolean(m.completed),
+  }));
+
+  store.goals[goalId] = {
+    id: goalId,
+    userId: uid || LOCAL_USER_ID,
+    weekStart: goal.weekStart,
+    slotIndex: typeof goal.slotIndex === 'number' ? Math.max(0, Math.min(20, goal.slotIndex)) : 0,
+    title: cleanTitle,
+    description: (goal.description || '').slice(0, 2000),
+    priority: goal.priority || 'medium',
+    category: (goal.category || 'General').trim().slice(0, 60) || 'General',
+    deadline: (goal.deadline || '').slice(0, 20),
+    measurableTarget: (goal.measurableTarget || '').slice(0, 300),
+    longTermObjective: (goal.longTermObjective || '').slice(0, 200),
+    status: goal.status || 'pending',
+    progress: Math.max(0, Math.min(100, Math.round(goal.progress || 0))),
+    milestones: cleanMilestones,
+    ...(existing?.carriedFromGoalId
+      ? { carriedFromGoalId: existing.carriedFromGoalId }
+      : goal.carriedFromGoalId?.trim()
         ? { carriedFromGoalId: sanitizeId(goal.carriedFromGoalId.trim()) }
         : {}),
-      ...(goal.carriedToWeekStart && isIsoDate(goal.carriedToWeekStart.trim())
-        ? { carriedToWeekStart: goal.carriedToWeekStart.trim() }
+    ...(goal.carriedToWeekStart && isIsoDate(goal.carriedToWeekStart.trim())
+      ? { carriedToWeekStart: goal.carriedToWeekStart.trim() }
+      : existing?.carriedToWeekStart
+        ? { carriedToWeekStart: existing.carriedToWeekStart }
         : {}),
-      updatedAt: serverTimestamp(),
-    };
+    createdAt: existing?.createdAt ?? timestamp,
+    updatedAt: timestamp,
+  };
 
-    if (!existing.exists()) {
-      await setDoc(doc(db, 'users', uid, 'goals', goalId), {
-        ...basePayload,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      const { carriedFromGoalId: _omit, ...updatePayload } = basePayload;
-      await updateDoc(doc(db, 'users', uid, 'goals', goalId), updatePayload);
-    }
-    return goalId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  writeStore(store);
+  return goalId;
 }
 
-export async function deleteGoal(uid: string, goalId: string): Promise<void> {
-  const path = `users/${uid}/goals/${goalId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'goals', goalId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+export async function deleteGoal(_uid: string, goalId: string): Promise<void> {
+  const store = readStore();
+  delete store.goals[goalId];
+  writeStore(store);
 }
 
 export async function carryForwardGoal(
@@ -417,11 +392,10 @@ export async function carryForwardGoal(
   if (!cleanTitle) {
     throw new Error('Carried goal title cannot be empty.');
   }
-  await requireAuthenticatedUser(uid);
+
+  const store = readStore();
+  const timestamp = nowIso();
   const newGoalId = sanitizeId(`goal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-  const batch = writeBatch(db);
-  const sourceRef = doc(db, 'users', uid, 'goals', sourceGoal.id);
-  const newRef = doc(db, 'users', uid, 'goals', newGoalId);
 
   const cleanMilestones = (sourceGoal.milestones || []).slice(0, 15).map((m) => ({
     id: sanitizeId(m.id || `m_${Math.random().toString(36).slice(2, 7)}`),
@@ -429,57 +403,46 @@ export async function carryForwardGoal(
     completed: Boolean(m.completed),
   }));
 
-  try {
-    batch.update(sourceRef, {
+  if (store.goals[sourceGoal.id]) {
+    store.goals[sourceGoal.id] = {
+      ...store.goals[sourceGoal.id],
       status: 'carried_forward',
       carriedToWeekStart: targetWeekStart,
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(newRef, {
-      userId: uid,
-      weekStart: targetWeekStart,
-      slotIndex: typeof sourceGoal.slotIndex === 'number' ? Math.max(0, Math.min(20, sourceGoal.slotIndex)) : 0,
-      title: cleanTitle,
-      description: (editedFields?.description ?? sourceGoal.description ?? '').slice(0, 2000),
-      priority: editedFields?.priority ?? sourceGoal.priority,
-      category: (sourceGoal.category || 'General').trim().slice(0, 60) || 'General',
-      deadline: addDaysToIsoDate(targetWeekStart, 6),
-      measurableTarget: (editedFields?.measurableTarget ?? sourceGoal.measurableTarget ?? '').slice(0, 300),
-      longTermObjective: (sourceGoal.longTermObjective ?? '').slice(0, 200),
-      status: 'pending',
-      progress: sourceGoal.progress < 100 ? Math.max(0, Math.min(100, Math.round(sourceGoal.progress))) : 0,
-      milestones: cleanMilestones,
-      carriedFromGoalId: sanitizeId(sourceGoal.id),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-    return newGoalId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/goals`);
+      updatedAt: timestamp,
+    };
   }
+
+  store.goals[newGoalId] = {
+    id: newGoalId,
+    userId: uid || LOCAL_USER_ID,
+    weekStart: targetWeekStart,
+    slotIndex: typeof sourceGoal.slotIndex === 'number' ? Math.max(0, Math.min(20, sourceGoal.slotIndex)) : 0,
+    title: cleanTitle,
+    description: (editedFields?.description ?? sourceGoal.description ?? '').slice(0, 2000),
+    priority: editedFields?.priority ?? sourceGoal.priority,
+    category: (sourceGoal.category || 'General').trim().slice(0, 60) || 'General',
+    deadline: addDaysToIsoDate(targetWeekStart, 6),
+    measurableTarget: (editedFields?.measurableTarget ?? sourceGoal.measurableTarget ?? '').slice(0, 300),
+    longTermObjective: (sourceGoal.longTermObjective ?? '').slice(0, 200),
+    status: 'pending',
+    progress: sourceGoal.progress < 100 ? Math.max(0, Math.min(100, Math.round(sourceGoal.progress))) : 0,
+    milestones: cleanMilestones,
+    carriedFromGoalId: sanitizeId(sourceGoal.id),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
+  return newGoalId;
 }
 
 // ---------------------------------------------------------------------------
 // Habits & Habit Logs
 // ---------------------------------------------------------------------------
 
-export async function listHabits(uid: string): Promise<Habit[]> {
-  const path = `users/${uid}/habits`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const q = query(
-      collection(db, 'users', uid, 'habits'),
-      where('userId', '==', uid),
-      limit(50),
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ ...(d.data() as Habit), id: d.id }));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listHabits(_uid: string): Promise<Habit[]> {
+  const store = readStore();
+  return Object.values(store.habits).slice(0, 50);
 }
 
 export async function saveHabit(
@@ -491,57 +454,35 @@ export async function saveHabit(
     throw new Error('Habit name cannot be empty.');
   }
   const habitId = sanitizeId(habit.id || `habit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-  const path = `users/${uid}/habits/${habitId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const existing = await getDoc(doc(db, 'users', uid, 'habits', habitId));
-    const payload = {
-      userId: uid,
-      name: cleanName,
-      description: (habit.description || '').slice(0, 500),
-      category: (habit.category || 'Daily').trim().slice(0, 60) || 'Daily',
-      targetDaysPerWeek: Math.max(1, Math.min(7, Math.round(habit.targetDaysPerWeek || 5))),
-      archived: Boolean(habit.archived),
-      updatedAt: serverTimestamp(),
-    };
-    if (!existing.exists()) {
-      await setDoc(doc(db, 'users', uid, 'habits', habitId), {
-        ...payload,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(doc(db, 'users', uid, 'habits', habitId), payload);
-    }
-    return habitId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  const store = readStore();
+  const existing = store.habits[habitId];
+  const timestamp = nowIso();
+
+  store.habits[habitId] = {
+    id: habitId,
+    userId: uid || LOCAL_USER_ID,
+    name: cleanName,
+    description: (habit.description || '').slice(0, 500),
+    category: (habit.category || 'Daily').trim().slice(0, 60) || 'Daily',
+    targetDaysPerWeek: Math.max(1, Math.min(7, Math.round(habit.targetDaysPerWeek || 5))),
+    archived: Boolean(habit.archived),
+    createdAt: existing?.createdAt ?? timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
+  return habitId;
 }
 
-export async function deleteHabit(uid: string, habitId: string): Promise<void> {
-  const path = `users/${uid}/habits/${habitId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'habits', habitId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+export async function deleteHabit(_uid: string, habitId: string): Promise<void> {
+  const store = readStore();
+  delete store.habits[habitId];
+  writeStore(store);
 }
 
-export async function listHabitLogs(uid: string): Promise<HabitLog[]> {
-  const path = `users/${uid}/habitLogs`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<HabitLog>({
-      uid,
-      subcollection: 'habitLogs',
-      orderField: 'date',
-      direction: 'desc',
-      maxItems: 400,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listHabitLogs(_uid: string): Promise<HabitLog[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.habitLogs), 'date', 'desc', 400);
 }
 
 export async function toggleHabitLog(
@@ -555,48 +496,30 @@ export async function toggleHabitLog(
   }
   const cleanHabitId = sanitizeId(habitId);
   const logId = sanitizeId(`${cleanHabitId}_${date}`);
-  const path = `users/${uid}/habitLogs/${logId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const existing = await getDoc(doc(db, 'users', uid, 'habitLogs', logId));
-    if (!existing.exists()) {
-      await setDoc(doc(db, 'users', uid, 'habitLogs', logId), {
-        userId: uid,
-        habitId: cleanHabitId,
-        date,
-        completed: Boolean(completed),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(doc(db, 'users', uid, 'habitLogs', logId), {
-        completed: Boolean(completed),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  const store = readStore();
+  const existing = store.habitLogs[logId];
+  const timestamp = nowIso();
+
+  store.habitLogs[logId] = {
+    id: logId,
+    userId: uid || LOCAL_USER_ID,
+    habitId: cleanHabitId,
+    date,
+    completed: Boolean(completed),
+    createdAt: existing?.createdAt ?? timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
 }
 
 // ---------------------------------------------------------------------------
 // AI Insights & Coach Messages
 // ---------------------------------------------------------------------------
 
-export async function listAiInsights(uid: string): Promise<AiWeeklyInsight[]> {
-  const path = `users/${uid}/aiInsights`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<AiWeeklyInsight>({
-      uid,
-      subcollection: 'aiInsights',
-      orderField: 'weekStart',
-      direction: 'desc',
-      maxItems: 52,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listAiInsights(_uid: string): Promise<AiWeeklyInsight[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.aiInsights), 'weekStart', 'desc', 52);
 }
 
 export async function saveAiInsight(
@@ -607,58 +530,40 @@ export async function saveAiInsight(
   if (!isIsoDate(weekId)) {
     throw new Error('Insight week start date must be in YYYY-MM-DD format.');
   }
-  const path = `users/${uid}/aiInsights/${weekId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const existing = await getDoc(doc(db, 'users', uid, 'aiInsights', weekId));
-    const payload = {
-      userId: uid,
-      weekStart: weekId,
-      weeklySummary: (insight.weeklySummary || '').trim().slice(0, 3000) || 'Summary unavailable for this week.',
-      achievements: clampStringList(insight.achievements || [], 15, 400),
-      improvementAreas: clampStringList(insight.improvementAreas || [], 15, 400),
-      recurringObstacles: clampStringList(insight.recurringObstacles || [], 15, 400),
-      productivityObservations:
-        (insight.productivityObservations || '').trim().slice(0, 2000) || 'No productivity observations recorded.',
-      goalAnalysis:
-        (insight.goalAnalysis || '').trim().slice(0, 2000) || 'No goal analysis recorded.',
-      habitObservations: (insight.habitObservations || '').trim().slice(0, 2000),
-      unfinishedGoalReasons: (insight.unfinishedGoalReasons || '').trim().slice(0, 2000),
-      recommendations: clampStringList(insight.recommendations || [], 10, 500),
-      nextWeekStrategy:
-        (insight.nextWeekStrategy || '').trim().slice(0, 2000) || 'Focus on your top three priorities next week.',
-      motivationalMessage:
-        (insight.motivationalMessage || '').trim().slice(0, 1000) || 'Keep building momentum one week at a time.',
-      modelUsed: (insight.modelUsed || '').trim().slice(0, 80) || 'gemini-helium',
-      updatedAt: serverTimestamp(),
-    };
-    if (!existing.exists()) {
-      await setDoc(doc(db, 'users', uid, 'aiInsights', weekId), {
-        ...payload,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(doc(db, 'users', uid, 'aiInsights', weekId), payload);
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  const store = readStore();
+  const existing = store.aiInsights[weekId];
+  const timestamp = nowIso();
+
+  store.aiInsights[weekId] = {
+    id: weekId,
+    userId: uid || LOCAL_USER_ID,
+    weekStart: weekId,
+    weeklySummary: (insight.weeklySummary || '').trim().slice(0, 3000) || 'Summary unavailable for this week.',
+    achievements: clampStringList(insight.achievements || [], 15, 400),
+    improvementAreas: clampStringList(insight.improvementAreas || [], 15, 400),
+    recurringObstacles: clampStringList(insight.recurringObstacles || [], 15, 400),
+    productivityObservations:
+      (insight.productivityObservations || '').trim().slice(0, 2000) || 'No productivity observations recorded.',
+    goalAnalysis:
+      (insight.goalAnalysis || '').trim().slice(0, 2000) || 'No goal analysis recorded.',
+    habitObservations: (insight.habitObservations || '').trim().slice(0, 2000),
+    unfinishedGoalReasons: (insight.unfinishedGoalReasons || '').trim().slice(0, 2000),
+    recommendations: clampStringList(insight.recommendations || [], 10, 500),
+    nextWeekStrategy:
+      (insight.nextWeekStrategy || '').trim().slice(0, 2000) || 'Focus on your top three priorities next week.',
+    motivationalMessage:
+      (insight.motivationalMessage || '').trim().slice(0, 1000) || 'Keep building momentum one week at a time.',
+    modelUsed: (insight.modelUsed || '').trim().slice(0, 80) || 'gemini-helium',
+    createdAt: existing?.createdAt ?? timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
 }
 
-export async function listCoachMessages(uid: string): Promise<CoachMessage[]> {
-  const path = `users/${uid}/coachMessages`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<CoachMessage>({
-      uid,
-      subcollection: 'coachMessages',
-      orderField: 'createdAt',
-      direction: 'asc',
-      maxItems: 100,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listCoachMessages(_uid: string): Promise<CoachMessage[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.coachMessages), 'createdAt', 'asc', 100);
 }
 
 export async function saveCoachMessage(
@@ -670,41 +575,30 @@ export async function saveCoachMessage(
   if (!cleanContent) {
     throw new Error('Coach message cannot be empty.');
   }
-  await requireAuthenticatedUser(uid);
   const messageId = sanitizeId(`msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-  const path = `users/${uid}/coachMessages/${messageId}`;
-  try {
-    await setDoc(doc(db, 'users', uid, 'coachMessages', messageId), {
-      userId: uid,
-      role,
-      content: cleanContent,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return messageId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+  const store = readStore();
+  const timestamp = nowIso();
+
+  store.coachMessages[messageId] = {
+    id: messageId,
+    userId: uid || LOCAL_USER_ID,
+    role,
+    content: cleanContent,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
+  return messageId;
 }
 
 // ---------------------------------------------------------------------------
 // Notifications & Journal & Achievements
 // ---------------------------------------------------------------------------
 
-export async function listNotifications(uid: string): Promise<NotificationItem[]> {
-  const path = `users/${uid}/notifications`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<NotificationItem>({
-      uid,
-      subcollection: 'notifications',
-      orderField: 'createdAt',
-      direction: 'desc',
-      maxItems: 50,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listNotifications(_uid: string): Promise<NotificationItem[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.notifications), 'createdAt', 'desc', 50);
 }
 
 export async function createNotificationIfMissing(
@@ -718,57 +612,44 @@ export async function createNotificationIfMissing(
     item.id || `notif_${item.weekStart}_${item.type}`,
     `notif_${Date.now()}`,
   );
-  const path = `users/${uid}/notifications/${notifId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const existing = await getDoc(doc(db, 'users', uid, 'notifications', notifId));
-    if (existing.exists()) return false;
-    await setDoc(doc(db, 'users', uid, 'notifications', notifId), {
-      userId: uid,
-      weekStart: item.weekStart,
-      type: item.type,
-      title: (item.title.trim() || 'Weekly Review Reminder').slice(0, 200),
-      message: (item.message.trim() || 'Time for your weekly review.').slice(0, 1000),
-      channel: item.channel,
-      deliveryStatus: item.deliveryStatus,
-      read: item.read,
-      retryCount: Math.max(0, Math.min(10, Math.round(item.retryCount || 0))),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return true;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+  const store = readStore();
+  if (store.notifications[notifId]) return false;
+
+  const timestamp = nowIso();
+  store.notifications[notifId] = {
+    id: notifId,
+    userId: uid || LOCAL_USER_ID,
+    weekStart: item.weekStart,
+    type: item.type,
+    title: (item.title.trim() || 'Weekly Review Reminder').slice(0, 200),
+    message: (item.message.trim() || 'Time for your weekly review.').slice(0, 1000),
+    channel: item.channel,
+    deliveryStatus: item.deliveryStatus,
+    read: item.read,
+    retryCount: Math.max(0, Math.min(10, Math.round(item.retryCount || 0))),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
+  return true;
 }
 
-export async function markNotificationRead(uid: string, notifId: string): Promise<void> {
-  const path = `users/${uid}/notifications/${notifId}`;
-  await requireAuthenticatedUser(uid);
-  try {
-    await updateDoc(doc(db, 'users', uid, 'notifications', notifId), {
+export async function markNotificationRead(_uid: string, notifId: string): Promise<void> {
+  const store = readStore();
+  if (store.notifications[notifId]) {
+    store.notifications[notifId] = {
+      ...store.notifications[notifId],
       read: true,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+      updatedAt: nowIso(),
+    };
+    writeStore(store);
   }
 }
 
-export async function listJournalEntries(uid: string): Promise<JournalEntry[]> {
-  const path = `users/${uid}/journalEntries`;
-  await requireAuthenticatedUser(uid);
-  try {
-    return await listWithOrderFallback<JournalEntry>({
-      uid,
-      subcollection: 'journalEntries',
-      orderField: 'createdAt',
-      direction: 'desc',
-      maxItems: 60,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listJournalEntries(_uid: string): Promise<JournalEntry[]> {
+  const store = readStore();
+  return sortItems(Object.values(store.journalEntries), 'createdAt', 'desc', 60);
 }
 
 export async function addJournalEntry(
@@ -784,37 +665,26 @@ export async function addJournalEntry(
   if (!isIsoDate(weekStart)) {
     throw new Error('Journal week start date must be in YYYY-MM-DD format.');
   }
-  await requireAuthenticatedUser(uid);
   const entryId = sanitizeId(`jrnl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-  const path = `users/${uid}/journalEntries/${entryId}`;
-  try {
-    await setDoc(doc(db, 'users', uid, 'journalEntries', entryId), {
-      userId: uid,
-      weekStart,
-      content: cleanContent,
-      tag: tag.slice(0, 60),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+  const store = readStore();
+  const timestamp = nowIso();
+
+  store.journalEntries[entryId] = {
+    id: entryId,
+    userId: uid || LOCAL_USER_ID,
+    weekStart,
+    content: cleanContent,
+    tag: tag.slice(0, 60),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  writeStore(store);
 }
 
-export async function listAchievements(uid: string): Promise<AchievementBadge[]> {
-  const path = `users/${uid}/achievements`;
-  await requireAuthenticatedUser(uid);
-  try {
-    const q = query(
-      collection(db, 'users', uid, 'achievements'),
-      where('userId', '==', uid),
-      limit(30),
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ ...(d.data() as AchievementBadge), id: d.id }));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+export async function listAchievements(_uid: string): Promise<AchievementBadge[]> {
+  const store = readStore();
+  return Object.values(store.achievements).slice(0, 30);
 }
 
 export async function evaluateAndAwardBadges(params: {
@@ -825,7 +695,6 @@ export async function evaluateAndAwardBadges(params: {
   existingBadges: AchievementBadge[];
 }): Promise<AchievementBadge[]> {
   const { uid, reviews, goals, habitLogs, existingBadges } = params;
-  await requireAuthenticatedUser(uid);
   const existingKeys = new Set(existingBadges.map((b) => b.badgeKey));
 
   const completedReviews = reviews.filter((r) => r.status === 'completed');
@@ -869,45 +738,43 @@ export async function evaluateAndAwardBadges(params: {
     });
   }
 
+  const store = readStore();
   const newlyAwarded: AchievementBadge[] = [];
+  const timestamp = nowIso();
+
   for (const cand of candidates) {
     if (!existingKeys.has(cand.badgeKey)) {
       const badgeId = sanitizeId(cand.badgeKey);
-      const badgeRef = doc(db, 'users', uid, 'achievements', badgeId);
-      try {
-        const snap = await getDoc(badgeRef);
-        if (snap.exists()) {
-          newlyAwarded.push({ ...(snap.data() as AchievementBadge), id: snap.id });
-          continue;
-        }
-        await setDoc(badgeRef, {
-          userId: uid,
-          badgeKey: cand.badgeKey,
-          title: cand.title,
-          description: cand.description,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        newlyAwarded.push({
-          id: badgeId,
-          userId: uid,
-          ...cand,
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `users/${uid}/achievements/${badgeId}`);
+      if (store.achievements[badgeId]) {
+        newlyAwarded.push(store.achievements[badgeId]);
+        continue;
       }
+      const badge: AchievementBadge = {
+        id: badgeId,
+        userId: uid || LOCAL_USER_ID,
+        badgeKey: cand.badgeKey,
+        title: cand.title,
+        description: cand.description,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+      store.achievements[badgeId] = badge;
+      newlyAwarded.push(badge);
     }
+  }
+
+  if (newlyAwarded.length > 0) {
+    writeStore(store);
   }
 
   return [...existingBadges, ...newlyAwarded];
 }
 
 // ---------------------------------------------------------------------------
-// Export & Account Data Deletion
+// Export & Local Data Reset
 // ---------------------------------------------------------------------------
 
 export async function exportAllUserData(uid: string) {
-  await requireAuthenticatedUser(uid);
   const [profile, reviews, goals, habits, habitLogs, insights, coachMessages, journalEntries, achievements] =
     await Promise.all([
       getUserProfile(uid),
@@ -935,42 +802,8 @@ export async function exportAllUserData(uid: string) {
   };
 }
 
-export async function deleteAllUserData(uid: string): Promise<void> {
-  await requireAuthenticatedUser(uid);
-  const subcollections = [
-    'weeklyReviews',
-    'goals',
-    'habits',
-    'habitLogs',
-    'aiInsights',
-    'coachMessages',
-    'notifications',
-    'journalEntries',
-    'achievements',
-  ];
-
-  for (const sub of subcollections) {
-    const path = `users/${uid}/${sub}`;
-    try {
-      while (true) {
-        const q = query(collection(db, 'users', uid, sub), where('userId', '==', uid), limit(200));
-        const snap = await getDocs(q);
-        if (snap.empty) break;
-        const batch = writeBatch(db);
-        snap.docs.forEach((d) => batch.delete(d.ref));
-        await batch.commit();
-        if (snap.size < 200) break;
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
-    }
-  }
-
-  try {
-    await deleteDoc(doc(db, 'users', uid));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
-  }
+export async function deleteAllUserData(_uid: string): Promise<void> {
+  removeRawStorage(STORAGE_KEY);
 }
 
 export function computeReviewStreak(reviews: WeeklyReview[], timeZone: string): {
@@ -990,7 +823,6 @@ export function computeReviewStreak(reviews: WeeklyReview[], timeZone: string): 
     cursor = addDaysToIsoDate(cursor, -7);
   }
 
-  // Longest streak over sorted completed weeks
   const sorted = Array.from(completedSet).sort();
   let longest = 0;
   let run = 0;

@@ -1,7 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { RefreshCw, Send } from 'lucide-react';
 import coachPortrait from '../assets/images/coach_atelier_portrait_1797576733653.jpg';
-import { authFetch } from '../lib/firebase';
 import { saveCoachMessage } from '../lib/dataService';
 import { addDaysToIsoDate, getLocalDateTimeParts } from '../shared/weekUtils';
 import type {
@@ -197,8 +196,9 @@ export function AiCoachView({
           ).length,
         }));
 
-      const res = await authFetch('/api/ai/coach', {
+      const res = await fetch('/api/ai/coach', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: trimmed.slice(0, 2000),
           aiTone: profile.aiTone || 'analytical',

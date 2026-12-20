@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
 import { z } from 'zod';
-import { requireAuth, type AuthRequest } from './auth.ts';
 import {
   AiUpstreamError,
   AnalyzeReviewRequestSchema,
@@ -20,6 +19,7 @@ import {
 import { getWeekBoundsForDate } from '../shared/weekUtils.ts';
 
 const ScheduleSyncSchema = z.object({
+  email: z.string().trim().max(254).optional().default(''),
   displayName: z.string().min(1).max(120).optional().default('Member'),
   timezone: z.string().min(1).max(80),
   reminderDay: z.enum([
@@ -38,6 +38,10 @@ const ScheduleSyncSchema = z.object({
   followUpReminder: z.boolean(),
   completedWeeks: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).max(100),
 });
+
+function getClientKey(req: express.Request): string {
+  return req.ip || 'local';
+}
 
 export function createApiApp(): express.Express {
   const app = express();
@@ -64,9 +68,9 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post('/api/ai/analyze-review', requireAuth, async (req: AuthRequest, res) => {
-    const uid = req.user!.uid;
-    const rl = checkRateLimit(`ai-analyze:${uid}`, 15, 15 * 60 * 1000);
+  app.post('/api/ai/analyze-review', async (req, res) => {
+    const clientKey = getClientKey(req);
+    const rl = checkRateLimit(`ai-analyze:${clientKey}`, 15, 15 * 60 * 1000);
     if (!rl.allowed) {
       res.status(429).json({
         error: `Rate limit exceeded. Please retry in ${rl.retryAfterSec} seconds.`,
@@ -94,9 +98,9 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/ai/coach', requireAuth, async (req: AuthRequest, res) => {
-    const uid = req.user!.uid;
-    const rl = checkRateLimit(`ai-coach:${uid}`, 30, 15 * 60 * 1000);
+  app.post('/api/ai/coach', async (req, res) => {
+    const clientKey = getClientKey(req);
+    const rl = checkRateLimit(`ai-coach:${clientKey}`, 30, 15 * 60 * 1000);
     if (!rl.allowed) {
       res.status(429).json({
         error: `Rate limit exceeded. Please retry in ${rl.retryAfterSec} seconds.`,
@@ -128,9 +132,8 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/automation/check', requireAuth, async (req: AuthRequest, res) => {
-    const uid = req.user!.uid;
-    const email = req.user!.email;
+  app.post('/api/automation/check', async (req, res) => {
+    const clientKey = getClientKey(req);
     const parsed = ScheduleSyncSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid schedule configuration.' });
@@ -138,9 +141,17 @@ export function createApiApp(): express.Express {
     }
 
     const record = registerUserSchedule({
-      uid,
-      email,
-      ...parsed.data,
+      uid: `local:${clientKey}`,
+      email: parsed.data.email || '',
+      displayName: parsed.data.displayName,
+      timezone: parsed.data.timezone,
+      reminderDay: parsed.data.reminderDay,
+      reminderTime: parsed.data.reminderTime,
+      emailNotifications: Boolean(parsed.data.emailNotifications && parsed.data.email),
+      inAppNotifications: parsed.data.inAppNotifications,
+      browserNotifications: parsed.data.browserNotifications,
+      followUpReminder: parsed.data.followUpReminder,
+      completedWeeks: parsed.data.completedWeeks,
     });
 
     const deliveries = await runScheduledCheckForUser(record, new Date());
@@ -154,9 +165,9 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post('/api/automation/test-email', requireAuth, async (req: AuthRequest, res) => {
-    const uid = req.user!.uid;
-    const rl = checkRateLimit(`email-test:${uid}`, 5, 15 * 60 * 1000);
+  app.post('/api/automation/test-email', async (req, res) => {
+    const clientKey = getClientKey(req);
+    const rl = checkRateLimit(`email-test:${clientKey}`, 5, 15 * 60 * 1000);
     if (!rl.allowed) {
       res.status(429).json({
         error: `Please wait ${rl.retryAfterSec} seconds before testing email again.`,
@@ -164,16 +175,34 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 254) : '';
     const timezone = typeof req.body?.timezone === 'string' ? req.body.timezone : 'UTC';
     const displayName =
       typeof req.body?.displayName === 'string' && req.body.displayName.trim()
         ? req.body.displayName.trim().slice(0, 120)
-        : req.user!.name || 'Member';
+        : 'Member';
     const bounds = getWeekBoundsForDate(new Date(), timezone);
+
+    if (!isSmtpConfigured()) {
+      res.status(503).json({
+        delivered: false,
+        error:
+          'SMTP email credentials (SMTP_HOST, SMTP_USER, SMTP_PASS) are not configured on the server yet. In-app and browser notifications remain active.',
+      });
+      return;
+    }
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({
+        delivered: false,
+        error: 'Please enter a valid email address in Profile before sending a test email.',
+      });
+      return;
+    }
 
     try {
       const result = await sendReminderEmail({
-        to: req.user!.email,
+        to: email,
         displayName,
         weekStart: bounds.weekStart,
         weekEnd: bounds.weekEnd,
@@ -188,7 +217,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      res.json({ delivered: true, recipient: req.user!.email });
+      res.json({ delivered: true, recipient: email });
     } catch (err) {
       res.status(502).json({
         delivered: false,
@@ -197,7 +226,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.get('/api/automation/status', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/automation/status', (req, res) => {
     const timezone = typeof req.query.timezone === 'string' ? req.query.timezone : 'UTC';
     const bounds = getWeekBoundsForDate(new Date(), timezone);
     res.json({

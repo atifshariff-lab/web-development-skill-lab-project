@@ -1,10 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AuthProvider, useAuth } from './lib/AuthContext';
+import { WorkspaceProvider, useWorkspace } from './lib/WorkspaceContext';
 import { ThemeProvider, useTheme } from './lib/ThemeContext';
 import { ToastProvider } from './lib/ToastContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { LandingPage } from './components/LandingPage';
-import { AuthModal, type AuthMode } from './components/AuthModal';
 import { AppShell, type NavSection } from './components/AppShell';
 import { DashboardView } from './components/DashboardView';
 import { WeeklyReviewView } from './components/WeeklyReviewView';
@@ -15,7 +13,6 @@ import { AiCoachView } from './components/AiCoachView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
-import { authFetch, logOut } from './lib/firebase';
 import {
   createNotificationIfMissing,
   evaluateAndAwardBadges,
@@ -44,18 +41,16 @@ import type {
 } from './shared/types';
 
 function WorkspaceApp() {
-  const { user, authReady, profile, profileLoading, profileError, refreshProfile } = useAuth();
+  const { uid, profile, profileLoading } = useWorkspace();
   const { setTheme } = useTheme();
 
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [selectedWeekStart, setSelectedWeekStart] = useState<string>(() =>
     getWeekBoundsForDate(new Date(), 'UTC').weekStart,
   );
 
   const [loadingData, setLoadingData] = useState(false);
-  const [workspaceLoadedUid, setWorkspaceLoadedUid] = useState<string | null>(null);
+  const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [reviews, setReviews] = useState<WeeklyReview[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -67,33 +62,25 @@ function WorkspaceApp() {
   const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
   const [badges, setBadges] = useState<AchievementBadge[]>([]);
 
-  const uid = user && user.emailVerified ? user.uid : null;
-  const syncedWeekUidRef = useRef<string | null>(null);
+  const syncedWeekRef = useRef(false);
   const syncedThemeKeyRef = useRef<string | null>(null);
   const lastAutomationKeyRef = useRef<string | null>(null);
 
-  // Sync theme and default selected week when the signed-in profile changes
   useEffect(() => {
-    if (profile) {
-      const themeKey = `${profile.uid}:${profile.theme || 'light'}`;
-      if (syncedThemeKeyRef.current !== themeKey) {
-        syncedThemeKeyRef.current = themeKey;
-        setTheme(profile.theme || 'light');
-      }
-      if (syncedWeekUidRef.current !== profile.uid) {
-        syncedWeekUidRef.current = profile.uid;
-        const bounds = getWeekBoundsForDate(new Date(), profile.timezone || 'UTC');
-        setSelectedWeekStart(bounds.weekStart);
-      }
-    } else {
-      syncedWeekUidRef.current = null;
-      syncedThemeKeyRef.current = null;
-      lastAutomationKeyRef.current = null;
+    if (!profile) return;
+    const themeKey = `${profile.uid}:${profile.theme || 'light'}`;
+    if (syncedThemeKeyRef.current !== themeKey) {
+      syncedThemeKeyRef.current = themeKey;
+      setTheme(profile.theme || 'light');
+    }
+    if (!syncedWeekRef.current) {
+      syncedWeekRef.current = true;
+      const bounds = getWeekBoundsForDate(new Date(), profile.timezone || 'UTC');
+      setSelectedWeekStart(bounds.weekStart);
     }
   }, [profile?.uid, profile?.timezone, profile?.theme, setTheme]);
 
   const loadWorkspaceData = useCallback(async () => {
-    if (!uid) return;
     setLoadingData(true);
     setWorkspaceError(null);
     try {
@@ -117,7 +104,7 @@ function WorkspaceApp() {
       setNotifications(notifs);
       setJournalEntries(jrnl);
       setBadges(bdg);
-      setWorkspaceLoadedUid(uid);
+      setWorkspaceLoaded(true);
 
       try {
         const updatedBadges = await evaluateAndAwardBadges({
@@ -140,15 +127,17 @@ function WorkspaceApp() {
   }, [uid]);
 
   const syncAutomationCheck = useCallback(async () => {
-    if (!uid || !profile) return;
+    if (!profile) return;
     try {
       const completedWeeks = reviews
         .filter((r) => r.status === 'completed' || r.status === 'skipped')
         .map((r) => r.weekStart);
 
-      const res = await authFetch('/api/automation/check', {
+      const res = await fetch('/api/automation/check', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          email: profile.email || '',
           displayName: profile.displayName,
           timezone: profile.timezone || 'UTC',
           reminderDay: profile.reminderDay || 'Sunday',
@@ -207,27 +196,13 @@ function WorkspaceApp() {
   }, [uid, profile, reviews]);
 
   useEffect(() => {
-    if (uid) {
-      void loadWorkspaceData();
-    } else {
-      setReviews([]);
-      setGoals([]);
-      setHabits([]);
-      setHabitLogs([]);
-      setInsights([]);
-      setCoachMessages([]);
-      setNotifications([]);
-      setJournalEntries([]);
-      setBadges([]);
-      setWorkspaceLoadedUid(null);
-      setWorkspaceError(null);
-    }
-  }, [uid, loadWorkspaceData]);
+    void loadWorkspaceData();
+  }, [loadWorkspaceData]);
 
   useEffect(() => {
-    if (uid && profile && workspaceLoadedUid === uid && !loadingData) {
+    if (profile && workspaceLoaded && !loadingData) {
       const key = [
-        uid,
+        profile.email || '',
         profile.timezone || 'UTC',
         profile.reminderDay || 'Sunday',
         profile.reminderTime || '19:00',
@@ -241,15 +216,16 @@ function WorkspaceApp() {
       }
     }
   }, [
-    uid,
+    profile?.email,
     profile?.timezone,
     profile?.reminderDay,
     profile?.reminderTime,
     profile?.emailNotifications,
     profile?.inAppNotifications,
     profile?.followUpReminder,
-    workspaceLoadedUid,
+    workspaceLoaded,
     loadingData,
+    syncAutomationCheck,
   ]);
 
   const handleNavigate = (section: NavSection, weekStart?: string) => {
@@ -260,7 +236,6 @@ function WorkspaceApp() {
   };
 
   const handleMarkNotificationRead = async (notifId: string) => {
-    if (!uid) return;
     try {
       await markNotificationRead(uid, notifId);
       setNotifications((prev) => prev.map((n) => (n.id === notifId ? { ...n, read: true } : n)));
@@ -269,7 +244,7 @@ function WorkspaceApp() {
     }
   };
 
-  if (!authReady || (user && user.emailVerified && profileLoading && !profile)) {
+  if (profileLoading && !profile) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
         <div className="text-sm text-slate-500 font-mono">Loading workspace...</div>
@@ -277,54 +252,13 @@ function WorkspaceApp() {
     );
   }
 
-  if (uid && !profile && profileError) {
+  if (!profile) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 px-6">
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-            Could not open your workspace
-          </h1>
-          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-            There was a problem loading or initializing your profile. Please retry or sign in again.
-          </p>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => void refreshProfile()}
-              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
-            >
-              Retry
-            </button>
-            <button
-              type="button"
-              onClick={() => void logOut()}
-              className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-            >
-              Sign Out
-            </button>
-          </div>
+        <div className="text-sm text-slate-600 dark:text-slate-400">
+          Unable to initialize local workspace. Please ensure browser storage is enabled and refresh.
         </div>
       </div>
-    );
-  }
-
-  // Show Landing Page + Auth Modal if unauthenticated or unverified
-  if (!uid || !profile) {
-    const showVerifyModal = Boolean(user && !user.emailVerified);
-    return (
-      <>
-        <LandingPage
-          onOpenAuth={(mode) => {
-            setAuthMode(mode);
-            setAuthModalOpen(true);
-          }}
-        />
-        <AuthModal
-          open={authModalOpen || showVerifyModal}
-          initialMode={authMode}
-          onClose={() => setAuthModalOpen(false)}
-        />
-      </>
     );
   }
 
@@ -338,14 +272,14 @@ function WorkspaceApp() {
       {workspaceError && (
         <div className="mb-6 p-4 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-red-700 dark:text-red-300 break-words">
-            Unable to sync some workspace records: {workspaceError}
+            Unable to load some workspace records: {workspaceError}
           </div>
           <button
             type="button"
             onClick={() => void loadWorkspaceData()}
             className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold shrink-0"
           >
-            Retry Sync
+            Retry
           </button>
         </div>
       )}
@@ -457,9 +391,9 @@ export default function App() {
     <ErrorBoundary>
       <ThemeProvider>
         <ToastProvider>
-          <AuthProvider>
+          <WorkspaceProvider>
             <WorkspaceApp />
-          </AuthProvider>
+          </WorkspaceProvider>
         </ToastProvider>
       </ThemeProvider>
     </ErrorBoundary>

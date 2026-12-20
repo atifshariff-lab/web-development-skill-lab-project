@@ -16,7 +16,6 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
 import {
   carryForwardGoal,
   saveAiInsight,
@@ -471,8 +470,9 @@ export function WeeklyReviewView({
         completedDays: weekHabitLogs.filter((l) => l.habitId === h.id).length,
       }));
 
-      const response = await authFetch('/api/ai/analyze-review', {
+      const response = await fetch('/api/ai/analyze-review', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           aiTone: profile.aiTone || 'analytical',
           currentReview: {

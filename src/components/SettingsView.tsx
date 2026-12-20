@@ -1,13 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { deleteUser } from 'firebase/auth';
 import { Bell, Download, Mail, Save, Trash2 } from 'lucide-react';
-import { auth, authFetch } from '../lib/firebase';
 import {
+  createOrEnsureUserProfile,
   deleteAllUserData,
   exportAllUserData,
   updateUserProfile,
 } from '../lib/dataService';
-import { useAuth } from '../lib/AuthContext';
+import { useWorkspace } from '../lib/WorkspaceContext';
 import { useTheme } from '../lib/ThemeContext';
 import { useToast } from '../lib/ToastContext';
 import { COMMON_TIMEZONES } from '../shared/weekUtils';
@@ -36,11 +35,12 @@ export function SettingsView({
   onRefresh,
   onTriggerSchedulerCheck,
 }: SettingsViewProps) {
-  const { refreshProfile } = useAuth();
+  const { refreshProfile } = useWorkspace();
   const { theme: activeTheme, setTheme } = useTheme();
   const { showToast } = useToast();
 
   const [displayName, setDisplayName] = useState(profile.displayName);
+  const [email, setEmail] = useState(profile.email || '');
   const [photoURL, setPhotoURL] = useState(profile.photoURL || '');
   const [timezone, setTimezone] = useState(profile.timezone || 'UTC');
   const [reminderDay, setReminderDay] = useState<ReminderDay>(profile.reminderDay || 'Sunday');
@@ -62,6 +62,7 @@ export function SettingsView({
 
   useEffect(() => {
     setDisplayName(profile.displayName);
+    setEmail(profile.email || '');
     setPhotoURL(profile.photoURL || '');
     setTimezone(profile.timezone || 'UTC');
     setReminderDay(profile.reminderDay || 'Sunday');
@@ -73,7 +74,7 @@ export function SettingsView({
     setThemePref(profile.theme || 'light');
     setAiEnabled(profile.aiEnabled);
     setAiTone(profile.aiTone || 'analytical');
-  }, [profile.uid]);
+  }, [profile.uid, profile.displayName, profile.email]);
 
   useEffect(() => {
     setThemePref(activeTheme);
@@ -81,7 +82,7 @@ export function SettingsView({
 
   useEffect(() => {
     let active = true;
-    authFetch(`/api/automation/status?timezone=${encodeURIComponent(timezone)}`)
+    fetch(`/api/automation/status?timezone=${encodeURIComponent(timezone)}`)
       .then(async (r) => {
         if (!r.ok) return null;
         return (await r.json()) as { smtpConfigured?: boolean; localDay?: string; localTime?: string };
@@ -113,6 +114,7 @@ export function SettingsView({
     try {
       await updateUserProfile(uid, {
         displayName: cleanName,
+        email: email.trim(),
         photoURL,
         timezone,
         reminderDay,
@@ -160,9 +162,10 @@ export function SettingsView({
     setFeedback(null);
     setError(null);
     try {
-      const res = await authFetch('/api/automation/test-email', {
+      const res = await fetch('/api/automation/test-email', {
         method: 'POST',
-        body: JSON.stringify({ timezone, displayName }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim(), timezone, displayName }),
       });
       const data = (await res.json()) as { delivered?: boolean; error?: string; recipient?: string };
       if (!res.ok || !data.delivered) {
@@ -193,20 +196,26 @@ export function SettingsView({
     }
   };
 
-  const handleDeleteAccount = async () => {
+  const handleResetData = async () => {
     setDeleting(true);
     setError(null);
+    setFeedback(null);
     try {
       await deleteAllUserData(uid);
-      if (auth.currentUser) {
-        await deleteUser(auth.currentUser);
-      }
+      await createOrEnsureUserProfile({
+        uid,
+        email: '',
+        displayName: 'Member',
+        skipExistenceCheck: true,
+      });
+      await refreshProfile();
+      await onRefresh();
+      setConfirmDelete(false);
+      setFeedback('All local data has been reset.');
+      showToast({ message: 'All local data has been reset.' });
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? `${err.message} (You may need to sign in again recently before deleting your auth account.)`
-          : 'Failed to delete account.',
-      );
+      setError(err instanceof Error ? err.message : 'Failed to reset local data.');
+    } finally {
       setDeleting(false);
     }
   };
@@ -218,7 +227,7 @@ export function SettingsView({
       <div className="pb-5 border-b border-slate-200 dark:border-slate-800">
         <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight">Settings</h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Update your name, weekly reminder time, look & feel, AI style, and account data.
+          Update your name, weekly reminder time, look & feel, AI style, and local browser data.
         </p>
       </div>
 
@@ -249,12 +258,13 @@ export function SettingsView({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">Email</label>
+              <label className="block text-xs font-medium mb-1">Email (Optional, for reminders)</label>
               <input
                 type="email"
-                disabled
-                value={profile.email}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 text-slate-500"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
               />
             </div>
           </div>
@@ -448,9 +458,9 @@ export function SettingsView({
         </div>
       </form>
 
-      {/* Data Export & Account Deletion */}
+      {/* Data Export & Local Data Reset */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-        <h2 className="font-display text-lg font-semibold">Your Data & Account</h2>
+        <h2 className="font-display text-lg font-semibold">Your Data</h2>
         <div className="flex flex-wrap items-center justify-between gap-4">
           <button
             type="button"
@@ -468,11 +478,11 @@ export function SettingsView({
               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-xs font-semibold hover:bg-red-50 dark:hover:bg-red-950/30"
             >
               <Trash2 className="w-4 h-4" />
-              <span>Delete Account & All Data</span>
+              <span>Reset All Local Data</span>
             </button>
           ) : (
             <div className="flex items-center gap-2">
-              <span className="text-xs text-red-600">Permanently erase everything?</span>
+              <span className="text-xs text-red-600">Erase all reviews, goals, and habits?</span>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(false)}
@@ -483,10 +493,10 @@ export function SettingsView({
               <button
                 type="button"
                 disabled={deleting}
-                onClick={handleDeleteAccount}
+                onClick={handleResetData}
                 className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold"
               >
-                {deleting ? 'Deleting...' : 'Confirm Delete'}
+                {deleting ? 'Resetting...' : 'Confirm Reset'}
               </button>
             </div>
           )}
