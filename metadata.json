@@ -1,0 +1,6 @@
+{
+  "name": "Weekly Review — AI Personal Growth System",
+  "description": "An intelligent weekly reflection, goal tracking, habit consistency, and AI personal coaching platform built around Sunday reviews.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
