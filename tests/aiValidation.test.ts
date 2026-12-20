@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WeeklyAnalysisOutputSchema } from '../src/shared/types.ts';
-import { AnalyzeReviewRequestSchema, generateWeeklyAnalysis } from '../src/server/ai.ts';
+import {
+  AnalyzeReviewRequestSchema,
+  CoachAskRequestSchema,
+  generateWeeklyAnalysis,
+} from '../src/server/ai.ts';
 
 test('WeeklyAnalysisOutputSchema accepts valid structured AI analysis JSON', () => {
   const valid = {
@@ -60,4 +64,44 @@ test('generateWeeklyAnalysis rejects empty review content before calling AI', as
     () => generateWeeklyAnalysis(emptyPayload),
     /Please add reflection notes, achievements, or goals/,
   );
+});
+
+test('CoachAskRequestSchema accepts partial or nullable Firestore context records', () => {
+  const parsed = CoachAskRequestSchema.parse({
+    question: '  What should I focus on next week?  ',
+    userContext: {
+      reviews: [
+        {
+          weekStart: '2026-12-14',
+          weekEnd: null,
+          status: null,
+          weeklyRating: null,
+          energyLevel: undefined,
+          mood: null,
+          productivityScore: null,
+          wentWell: 'Finished slides',
+          slipped: null,
+          obstacles: null,
+        },
+      ],
+      goals: [{ title: 'Ship v1', status: null, progress: null, category: null }],
+      habits: [{ name: 'Walk', category: null, targetDaysPerWeek: null, recentCompletions: null }],
+    },
+  });
+
+  assert.equal(parsed.question, 'What should I focus on next week?');
+  assert.equal(parsed.aiTone, 'analytical');
+  assert.equal(parsed.userContext.reviews[0].weeklyRating, 7);
+  assert.equal(parsed.userContext.reviews[0].mood, 'neutral');
+  assert.deepEqual(parsed.userContext.reviews[0].obstacles, []);
+  assert.equal(parsed.userContext.goals[0].category, 'General');
+  assert.equal(parsed.userContext.habits[0].targetDaysPerWeek, 5);
+});
+
+test('CoachAskRequestSchema rejects blank questions', () => {
+  assert.throws(() => {
+    CoachAskRequestSchema.parse({
+      question: '   ',
+    });
+  });
 });

@@ -114,9 +114,11 @@ async function startServer() {
 
     const parsed = CoachAskRequestSchema.safeParse(req.body);
     if (!parsed.success) {
+      const details = parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`);
+      console.warn('AI coach validation error:', details.join('; '));
       res.status(400).json({
         error: 'Invalid coach request payload.',
-        details: parsed.error.issues.map((i) => i.message),
+        details,
       });
       return;
     }

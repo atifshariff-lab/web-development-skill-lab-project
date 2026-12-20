@@ -352,60 +352,81 @@ ${JSON.stringify(
   return { analysis: validated, modelUsed };
 }
 
+const NullableString = (maxLen: number, fallback = '') =>
+  z
+    .string()
+    .nullish()
+    .transform((v) => (typeof v === 'string' ? v.slice(0, maxLen) : fallback));
+
+const NullableNumber = (fallback = 0) =>
+  z
+    .number()
+    .finite()
+    .nullish()
+    .transform((v) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback));
+
 export const CoachAskRequestSchema = z.object({
-  question: z.string().min(1).max(2000),
-  aiTone: z.enum(['direct', 'encouraging', 'analytical']).optional().default('analytical'),
+  question: z.string().trim().min(1, 'Please type a question first.').max(2000),
+  aiTone: z.enum(['direct', 'encouraging', 'analytical']).nullish().transform((v) => v ?? 'analytical'),
   conversationHistory: z
     .array(
       z.object({
         role: z.enum(['user', 'assistant']),
-        content: z.string().max(4000),
+        content: z.string().transform((v) => v.slice(0, 4000)),
       }),
     )
-    .max(12)
-    .optional()
-    .default([]),
-  userContext: z.object({
-    reviews: z
-      .array(
-        z.object({
-          weekStart: z.string(),
-          weekEnd: z.string(),
-          status: z.string(),
-          weeklyRating: z.number(),
-          energyLevel: z.number(),
-          mood: z.string(),
-          productivityScore: z.number(),
-          wentWell: z.string().max(1500),
-          slipped: z.string().max(1500),
-          obstacles: z.array(z.string()).max(15),
-          biggestLesson: z.string().max(500).optional().default(''),
-        }),
-      )
-      .max(16),
-    goals: z
-      .array(
-        z.object({
-          weekStart: z.string(),
-          title: z.string(),
-          priority: z.string(),
-          status: z.string(),
-          progress: z.number(),
-          category: z.string(),
-        }),
-      )
-      .max(50),
-    habits: z
-      .array(
-        z.object({
-          name: z.string(),
-          category: z.string(),
-          targetDaysPerWeek: z.number(),
-          recentCompletions: z.number(),
-        }),
-      )
-      .max(30),
-  }),
+    .nullish()
+    .transform((v) => (Array.isArray(v) ? v.slice(-12) : [])),
+  userContext: z
+    .object({
+      reviews: z
+        .array(
+          z.object({
+            weekStart: NullableString(20),
+            weekEnd: NullableString(20),
+            status: NullableString(40, 'draft'),
+            weeklyRating: NullableNumber(7),
+            energyLevel: NullableNumber(7),
+            mood: NullableString(40, 'neutral'),
+            productivityScore: NullableNumber(0),
+            wentWell: NullableString(1500),
+            slipped: NullableString(1500),
+            obstacles: z
+              .array(z.string().transform((s) => s.slice(0, 200)))
+              .nullish()
+              .transform((v) => (Array.isArray(v) ? v.slice(0, 15) : [])),
+            biggestLesson: NullableString(500),
+          }),
+        )
+        .nullish()
+        .transform((v) => (Array.isArray(v) ? v.slice(0, 16) : [])),
+      goals: z
+        .array(
+          z.object({
+            weekStart: NullableString(20),
+            title: NullableString(200),
+            priority: NullableString(20, 'medium'),
+            status: NullableString(40, 'pending'),
+            progress: NullableNumber(0),
+            category: NullableString(60, 'General'),
+          }),
+        )
+        .nullish()
+        .transform((v) => (Array.isArray(v) ? v.slice(0, 50) : [])),
+      habits: z
+        .array(
+          z.object({
+            name: NullableString(120),
+            category: NullableString(60, 'Daily'),
+            targetDaysPerWeek: NullableNumber(5),
+            recentCompletions: NullableNumber(0),
+          }),
+        )
+        .nullish()
+        .transform((v) => (Array.isArray(v) ? v.slice(0, 30) : [])),
+    })
+    .nullish()
+    .transform((v) => v ?? { reviews: [], goals: [], habits: [] }),
 });
 
 export type CoachAskRequest = z.infer<typeof CoachAskRequestSchema>;
@@ -428,7 +449,7 @@ STRICT DATA INTEGRITY RULES:
 1. Base every claim, comparison, and pattern strictly on the user's saved weekly reviews, goals, and habits provided below.
 2. NEVER invent past weeks, scores, or goals. If there is insufficient data (e.g., fewer than 2 weeks for a month-over-month comparison), explicitly say so and work with what exists.
 3. Cite exact week dates, goal titles, habit names, and ratings from the context when explaining patterns.
-4. Keep responses concise, well-structured with clear headings or bullet points, and directly actionable.`;
+4. Keep responses concise, easy to read with short headings or bullet points, and directly actionable.`;
 
   const contextBlock = `AUTHORIZED USER HISTORY:
 ${JSON.stringify(userContext, null, 2)}
@@ -451,6 +472,9 @@ ${question}`;
       input: contextBlock,
       system_instruction: systemInstruction,
       store: false,
+      generation_config: {
+        thinking_level: 'low',
+      },
     }),
   );
 
