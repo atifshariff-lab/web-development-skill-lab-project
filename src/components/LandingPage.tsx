@@ -8,6 +8,9 @@ import {
 } from 'lucide-react';
 import { useTheme } from '../lib/ThemeContext';
 import type { AuthMode } from './AuthModal';
+import heroWeeklyDesk from '../assets/images/hero_weekly_desk_1797576732246.jpg';
+import reflectionRitualCard from '../assets/images/reflection_ritual_card_1797576732352.jpg';
+import coachAtelierPortrait from '../assets/images/coach_atelier_portrait_1797576733653.jpg';
 
 interface LandingPageProps {
   onOpenAuth: (mode: AuthMode) => void;
@@ -188,7 +191,7 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
               <div className="h-full min-h-[300px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900">
                 {!heroImgFailed ? (
                   <img
-                    src="/src/assets/images/hero_weekly_desk_1797576732246.jpg"
+                    src={heroWeeklyDesk}
                     alt="Minimalist oak study desk with weekly journal and productivity analytics laptop"
                     referrerPolicy="no-referrer"
                     onError={() => setHeroImgFailed(true)}
@@ -309,7 +312,7 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
               <div className="mt-6 h-56 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800">
                 {!ritualImgFailed ? (
                   <img
-                    src="/src/assets/images/reflection_ritual_card_1797576732352.jpg"
+                    src={reflectionRitualCard}
                     alt="Pen on structured weekly grid notebook beside coffee cup"
                     referrerPolicy="no-referrer"
                     onError={() => setRitualImgFailed(true)}
@@ -334,7 +337,7 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
               <div className="mt-6 h-56 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800">
                 {!coachImgFailed ? (
                   <img
-                    src="/src/assets/images/coach_atelier_portrait_1797576733653.jpg"
+                    src={coachAtelierPortrait}
                     alt="Balanced matte slate and brushed steel geometric blocks"
                     referrerPolicy="no-referrer"
                     onError={() => setCoachImgFailed(true)}

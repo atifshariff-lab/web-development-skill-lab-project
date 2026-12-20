@@ -23,8 +23,14 @@ export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const code = (error as { code?: string } | null)?.code;
+    const message = error instanceof Error ? error.message : '';
+    if (code === 'not-found') {
+      console.error(
+        `Cloud Firestore database "${firebaseConfig.firestoreDatabaseId}" was not found for project "${firebaseConfig.projectId}". Create a Cloud Firestore database in Firebase Console.`,
+      );
+    } else if (message.includes('the client is offline')) {
+      console.error('Could not reach Cloud Firestore. Check your internet connection and verify Firestore is created in Firebase Console.');
     }
   }
 }
